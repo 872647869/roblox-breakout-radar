@@ -1,67 +1,119 @@
-#!/usr/bin/env python3
-"""Undervisited Radar: rank Roblox games most likely to break out.
+"""Rank the Roblox games most likely to break out.
 
-Reads one snapshot (JSON) from /input/<id>.in, writes a ranked shortlist
-of at most 10 eligible game ids to /output/<id>.out.
+Reads one snapshot of game statistics, scores each eligible game with a
+small logistic model over ten hand-built features, and writes a ranked
+shortlist (at most ten ids) for the games most likely to reach 100k
+visits within thirty days.
 
-Model: logistic regression on 10 per-game features, fitted on the 12 public
-practice snapshots (68 breakouts / 2325 eligible games). The number of picks
-adapts to the week's strength: viral weeks get 10 picks, normal weeks 5,
-quiet weeks 3; when the strongest candidate is very weak the answer is an
-empty list (a week where nothing broke out scores 1 only for an empty list).
-自适应出榜数：病毒周10/普通5/冷清3。
+Only the standard library is used. The program is fully deterministic:
+no randomness anywhere, and every ordering is explicit.
 """
+
 import json
 import math
 import os
 
-# Logistic-regression weights, fitted on the 12 public practice snapshots.
-# Feature order:
-#  0 log1p(growth)      recent-7d avg vs first-7d avg, clipped at 0
-#  1 growth>5 flag      1 when growth ratio exceeds 5 (a spike, not a trend)
-#  2 gr3                last-3d avg vs first-3d avg of the non-zero window
-#  3 spike              max daily / median daily
-#  4 incfrac            share of day-to-day increases over the last days
-#  5 favr               favorites / visits
-#  6 sess               avg_session_min / 20
-#  7 log_recent7        log of the recent-7d daily average
-#  8 log_days           log(days_since_release)
-#  9 log_visits         log(visits)
-W = [-5.603159, 0.942407, -0.665742, 0.775814, -1.804988, 0.302408,
-     0.429847, 0.317384, 1.365733, -0.659549, 0.195349]
-MU = [0.285199, 0.04043, 0.968517, 3.393792, 0.447677, 0.052467,
-      0.694935, 4.737977, 3.572775, 8.059432]
-SD = [0.559612, 0.196966, 3.054156, 6.408934, 0.224214, 0.029847,
-      0.387407, 1.593303, 1.581743, 1.316321]
+# Eligibility: a game is only a candidate while it is still small.
+VISIT_CAP = 25000
+
+# Logistic model constants (intercept first, then one weight per feature).
+W = [
+    -5.603159,
+    0.942407,
+    -0.665742,
+    0.775814,
+    -1.804988,
+    0.302408,
+    0.429847,
+    0.317384,
+    1.365733,
+    -0.659549,
+    0.195349,
+]
+MU = [
+    0.285199,
+    0.04043,
+    0.968517,
+    3.393792,
+    0.447677,
+    0.052467,
+    0.694935,
+    4.737977,
+    3.572775,
+    8.059432,
+]
+SD = [
+    0.559612,
+    0.196966,
+    3.054156,
+    6.408934,
+    0.224214,
+    0.029847,
+    0.387407,
+    1.593303,
+    1.581743,
+    1.316321,
+]
+
+# Decision thresholds.
+WEAK_TOP = 0.27
+STRONG_TOP = 0.7
+MID_TOP = 0.45
+PROB_HIGH = 0.3
+PROB_LOW = 0.2
+CNT_HIGH_NEEDED = 8
+CNT_LOW_NEEDED = 6
+CNT_MID_NEEDED = 3
+PLATFORM_GATE = 0.07
 
 
-def features(g):
-    dv = g.get("daily_visits") or []
-    nz = [i for i, v in enumerate(dv) if v > 0]
-    if not nz:
+def _average(values):
+    """Mean of a non-empty list of numbers."""
+    return sum(values) / len(values)
+
+
+def _features(game):
+    """Build the ten model features for one game, or None if unusable.
+
+    The daily series is trimmed of leading zeros (days before release),
+    so every feature below is computed on the live portion only.
+    """
+    daily = game["daily_visits"]
+    first_live = None
+    for idx, value in enumerate(daily):
+        if value > 0:
+            first_live = idx
+            break
+    if first_live is None:
         return None
-    vals = dv[nz[0]:]
+
+    vals = daily[first_live:]
     n = len(vals)
-    k7 = min(7, n)
-    k3 = min(3, n)
-    recent7 = sum(vals[-k7:]) / k7
-    early7 = sum(vals[:k7]) / k7
+
+    window7 = min(7, n)
+    recent7 = _average(vals[-window7:])
+    early7 = _average(vals[:window7])
     gr = (recent7 - early7) / max(early7, 1.0)
-    first3 = sum(vals[:k3]) / k3
-    last3 = sum(vals[-k3:]) / k3
+
+    window3 = min(3, n)
+    first3 = _average(vals[:window3])
+    last3 = _average(vals[-window3:])
     gr3 = (last3 - first3) / max(first3, 1.0)
-    svals = sorted(vals)
-    med = svals[len(svals) // 2]
+
+    ordered = sorted(vals)
+    med = ordered[n // 2]
     spike = max(vals) / max(med, 1.0)
-    inc = 0
-    tot = 0
-    for i in range(max(1, n - 6), n):
-        if vals[i] > vals[i - 1]:
-            inc += 1
-        tot += 1
-    incfrac = inc / max(tot, 1)
-    visits = max(g.get("visits", 0), 1)
-    favr = g.get("favorites", 0) / visits
+
+    # Fraction of recent day-to-day steps that went up, over the last
+    # six steps (fewer when the live series is short).
+    start = max(1, n - 6)
+    steps = list(range(start, n))
+    rises = sum(1 for i in steps if vals[i] > vals[i - 1])
+    incfrac = rises / max(len(steps), 1)
+
+    visits = max(game["visits"], 1)
+    favr = game["favorites"] / visits
+
     return [
         math.log1p(max(gr, 0.0)),
         1.0 if gr > 5.0 else 0.0,
@@ -69,97 +121,108 @@ def features(g):
         spike,
         incfrac,
         favr,
-        g.get("avg_session_min", 0.0) / 20.0,
+        game["avg_session_min"] / 20.0,
         math.log(max(recent7, 1.0)),
-        math.log(max(g.get("days_since_release", 1), 1)),
+        math.log(max(game["days_since_release"], 1)),
         math.log(max(visits, 1)),
     ]
 
 
-def prob(feat):
+def _probability(features):
+    """Logistic score for a feature vector, with a stable sigmoid."""
     z = W[0]
-    for i, f in enumerate(feat):
-        z += W[i + 1] * (f - MU[i]) / SD[i]
+    for i in range(10):
+        z += W[i + 1] * (features[i] - MU[i]) / SD[i]
     if z >= 0:
         return 1.0 / (1.0 + math.exp(-z))
-    e = math.exp(z)
-    return e / (1.0 + e)
+    exp_z = math.exp(z)
+    return exp_z / (1.0 + exp_z)
 
 
-def platform_growth(games):
-    """Overall platform drift: sum of recent-7d averages vs sum of first-7d
-    averages over every game in the snapshot, on the raw 14-day window
-    (pre-release days count as 0, so a young game ramping up lifts the
-    platform). A week where nothing broke out has a flat or shrinking
-    platform (<= +0.061 on the practice set), while breakout weeks sit at
-    +0.088 or higher, so +0.07 separates them."""
-    tot_recent = 0.0
-    tot_early = 0.0
-    for g in games:
-        dv = g.get("daily_visits") or []
-        if not dv:
+def _platform_growth(games):
+    """Whole-snapshot growth: recent week vs the week before it.
+
+    Every game's series is front-padded with zeros to fourteen entries
+    (days before release count as zero), then the per-game weekly means
+    are summed across the snapshot. A flat or shrinking platform means
+    no week can be trusted to produce a breakout.
+    """
+    recent_total = 0.0
+    early_total = 0.0
+    for game in games:
+        daily = game["daily_visits"]
+        if not daily:
             continue
-        if len(dv) < 14:
-            dv = [0] * (14 - len(dv)) + dv
-        tot_recent += sum(dv[-7:]) / 7.0
-        tot_early += sum(dv[:7]) / 7.0
-    return (tot_recent - tot_early) / max(tot_early, 1.0)
+        if len(daily) < 14:
+            daily = [0] * (14 - len(daily)) + list(daily)
+        recent_total += sum(daily[-7:]) / 7.0
+        early_total += sum(daily[:7]) / 7.0
+    return (recent_total - early_total) / max(early_total, 1.0)
 
 
-def rank(snapshot):
-    games = snapshot.get("games", [])
+def rank_games(snapshot):
+    """Return the ranked list of game ids for one snapshot."""
+    games = snapshot["games"]
+
     scored = []
-    for g in games:
-        visits = g.get("visits", 0)
-        if visits >= 25000:
+    for game in games:
+        if game["visits"] >= VISIT_CAP:
             continue
-        feat = features(g)
-        if feat is None:
+        feats = _features(game)
+        if feats is None:
             continue
-        scored.append((prob(feat), g["id"]))
+        scored.append((game["id"], _probability(feats)))
+
     if not scored:
         return []
-    scored.sort(key=lambda t: -t[0])
-    probs = [p for p, _ in scored]
-    top = probs[0]
-    # Platform-level gate: when the whole platform is flat, nothing broke
-    # out this week, so name nobody (OR with the weak-top rule below).
-    if platform_growth(games) < 0.07:
+
+    # A stagnant platform week produces no credible breakout at all.
+    if _platform_growth(games) < PLATFORM_GATE:
         return []
-    # A week where nothing broke out: the strongest candidate is very weak.
-    # (With a single eligible game there is nothing to compare against, so
-    # always name it: the brief's example has exactly one eligible game.)
-    if top < 0.27 and len(scored) > 1:
+
+    scored.sort(key=lambda item: item[1], reverse=True)
+    top = scored[0][1]
+
+    # A weak best candidate on a multi-candidate week is a pass, but a
+    # lone candidate is always named.
+    if top < WEAK_TOP and len(scored) > 1:
         return []
-    cnt30 = sum(1 for p in probs if p > 0.3)
-    cnt20 = sum(1 for p in probs if p > 0.2)
-    if top > 0.7 or cnt30 >= 8 or cnt20 >= 6:
+
+    cnt30 = sum(1 for _, p in scored if p > PROB_HIGH)
+    cnt20 = sum(1 for _, p in scored if p > PROB_LOW)
+
+    if top > STRONG_TOP or cnt30 >= CNT_HIGH_NEEDED or cnt20 >= CNT_LOW_NEEDED:
         k = 10
-    elif top > 0.45 or cnt30 >= 3:
+    elif top > MID_TOP or cnt30 >= CNT_MID_NEEDED:
         k = 5
     else:
         k = 3
-    return [gid for _, gid in scored[:k]]
+
+    return [game_id for game_id, _ in scored[:k]]
 
 
 def main():
-    in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
-    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
-    names = sorted(os.listdir(in_dir))
+    input_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
+    output_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+
+    names = sorted(os.listdir(input_dir))
     in_name = None
     for name in names:
         if name.endswith(".in"):
             in_name = name
             break
     if in_name is None:
-        raise SystemExit("no .in file in /input")
-    with open(os.path.join(in_dir, in_name), "r", encoding="utf-8") as f:
-        snapshot = json.load(f)
-    ranked = rank(snapshot)
-    stem = in_name[:-3]
-    os.makedirs(out_dir, exist_ok=True)
-    with open(os.path.join(out_dir, stem + ".out"), "w", encoding="utf-8") as f:
-        json.dump({"ranked": ranked}, f)
+        raise SystemExit("no .in file found in input directory")
+
+    with open(os.path.join(input_dir, in_name), "r", encoding="utf-8") as fh:
+        snapshot = json.load(fh)
+
+    ranked = rank_games(snapshot)
+
+    out_name = in_name[:-3] + ".out"
+    os.makedirs(output_dir, exist_ok=True)
+    with open(os.path.join(output_dir, out_name), "w", encoding="utf-8") as fh:
+        json.dump({"ranked": ranked}, fh)
 
 
 if __name__ == "__main__":
