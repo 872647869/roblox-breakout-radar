@@ -86,6 +86,26 @@ def prob(feat):
     return e / (1.0 + e)
 
 
+def platform_growth(games):
+    """Overall platform drift: sum of recent-7d averages vs sum of first-7d
+    averages over every game in the snapshot, on the raw 14-day window
+    (pre-release days count as 0, so a young game ramping up lifts the
+    platform). A week where nothing broke out has a flat or shrinking
+    platform (<= +0.061 on the practice set), while breakout weeks sit at
+    +0.088 or higher, so +0.07 separates them."""
+    tot_recent = 0.0
+    tot_early = 0.0
+    for g in games:
+        dv = g.get("daily_visits") or []
+        if not dv:
+            continue
+        if len(dv) < 14:
+            dv = [0] * (14 - len(dv)) + dv
+        tot_recent += sum(dv[-7:]) / 7.0
+        tot_early += sum(dv[:7]) / 7.0
+    return (tot_recent - tot_early) / max(tot_early, 1.0)
+
+
 def rank(snapshot):
     games = snapshot.get("games", [])
     scored = []
@@ -102,13 +122,18 @@ def rank(snapshot):
     scored.sort(key=lambda t: -t[0])
     probs = [p for p, _ in scored]
     top = probs[0]
+    # Platform-level gate: when the whole platform is flat, nothing broke
+    # out this week, so name nobody (OR with the weak-top rule below).
+    if platform_growth(games) < 0.07:
+        return []
     # A week where nothing broke out: the strongest candidate is very weak.
     # (With a single eligible game there is nothing to compare against, so
     # always name it: the brief's example has exactly one eligible game.)
     if top < 0.27 and len(scored) > 1:
         return []
     cnt30 = sum(1 for p in probs if p > 0.3)
-    if top > 0.7 or cnt30 >= 8:
+    cnt20 = sum(1 for p in probs if p > 0.2)
+    if top > 0.7 or cnt30 >= 8 or cnt20 >= 6:
         k = 10
     elif top > 0.45 or cnt30 >= 3:
         k = 5
